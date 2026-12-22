@@ -1,12 +1,8 @@
-/* This is .NET safe implementation of Crc32 algorithm.
- * This implementation was investigated as fastest from different variants. It based on Robert Vazan native implementations of Crc32C
- * Also, it is good for x64 and for x86, so, it seems, there is no sense to do 2 different realizations.
- * 
- * Addition: some speed increase was found with splitting xor to 4 independent blocks. Also, some attempts to optimize unaligned tails was unsuccessfull (JIT limitations?).
- * 
- * 
- * Max Vysokikh, 2016-2017
- */
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 
 namespace EfficientDynamoDb.Internal.Crc
 {
@@ -35,42 +31,179 @@ namespace EfficientDynamoDb.Internal.Crc
 			}
 		}
 
-		public uint Append(uint crc, byte[] input, int offset, int length)
+		public unsafe uint Append(uint crc, byte[] input, int offset, int length)
 		{
-			uint crcLocal = uint.MaxValue ^ crc;
+			if (length == 0)
+				return crc;
 
-			uint[] table = _table;
+			fixed (byte* pBase = input)
+			{
+				var ptr = pBase + offset;
+
+				if (Pclmulqdq.IsSupported && Sse41.IsSupported && length >= 64)
+					return AppendPclmulqdq(crc, ptr, length);
+
+				if (Crc32.IsSupported)
+					return AppendArm(crc, ptr, length);
+
+				return AppendTable(crc, ptr, length);
+			}
+		}
+
+		private unsafe uint AppendPclmulqdq(uint crc, byte* ptr, int length)
+		{
+			uint crcLocal = ~crc;
+
+			var x0 = Sse2.LoadVector128(ptr).AsUInt64();
+			var x1 = Sse2.LoadVector128(ptr + 16).AsUInt64();
+			var x2 = Sse2.LoadVector128(ptr + 32).AsUInt64();
+			var x3 = Sse2.LoadVector128(ptr + 48).AsUInt64();
+			ptr += 64;
+			length -= 64;
+
+			x0 = Sse2.Xor(x0, Vector128.CreateScalar(crcLocal).AsUInt64());
+
+			if (length >= 64)
+			{
+				var k1k2 = Vector128.Create(0x154442bd4UL, 0x1c6e41596UL);
+				do
+				{
+					x0 = Fold(x0, Sse2.LoadVector128(ptr).AsUInt64(), k1k2);
+					x1 = Fold(x1, Sse2.LoadVector128(ptr + 16).AsUInt64(), k1k2);
+					x2 = Fold(x2, Sse2.LoadVector128(ptr + 32).AsUInt64(), k1k2);
+					x3 = Fold(x3, Sse2.LoadVector128(ptr + 48).AsUInt64(), k1k2);
+					ptr += 64;
+					length -= 64;
+				} while (length >= 64);
+			}
+
+			var k3k4 = Vector128.Create(0x1751997d0UL, 0x0ccaa009eUL);
+			x1 = Fold(x0, x1, k3k4);
+			x2 = Fold(x1, x2, k3k4);
+			x3 = Fold(x2, x3, k3k4);
+
 			while (length >= 16)
 			{
-				var a = table[(3 * 256) + input[offset + 12]]
-					^ table[(2 * 256) + input[offset + 13]]
-					^ table[(1 * 256) + input[offset + 14]]
-					^ table[(0 * 256) + input[offset + 15]];
-
-				var b = table[(7 * 256) + input[offset + 8]]
-					^ table[(6 * 256) + input[offset + 9]]
-					^ table[(5 * 256) + input[offset + 10]]
-					^ table[(4 * 256) + input[offset + 11]];
-
-				var c = table[(11 * 256) + input[offset + 4]] 
-					^ table[(10 * 256) + input[offset + 5]] 
-					^ table[(9 * 256) + input[offset + 6]] 
-					^ table[(8 * 256) + input[offset + 7]];
-
-				var d = table[(15 * 256) + ((byte)crcLocal ^ input[offset])]
-					^ table[(14 * 256) + ((byte)(crcLocal >> 8) ^ input[offset + 1])]
-					^ table[(13 * 256) + ((byte)(crcLocal >> 16) ^ input[offset + 2])]
-					^ table[(12 * 256) + ((crcLocal >> 24) ^ input[offset + 3])];
-
-				crcLocal = d ^ c ^ b ^ a;
-				offset += 16;
+				x3 = Fold(x3, Sse2.LoadVector128(ptr).AsUInt64(), k3k4);
+				ptr += 16;
 				length -= 16;
 			}
 
-			while (--length >= 0)
-				crcLocal = table[(byte)(crcLocal ^ input[offset++])] ^ crcLocal >> 8;
+			// Fold 128 bits -> 64 bits
+			var t = Pclmulqdq.CarrylessMultiply(x3, k3k4, 0x10);
+			x3 = Sse2.Xor(Sse2.ShiftRightLogical128BitLane(x3, 8), t);
 
-			return crcLocal ^ uint.MaxValue;
+			// Fold 64 bits -> 32 bits
+			var mask32 = Vector128.Create(0xFFFFFFFFUL, 0UL);
+			var k5 = Vector128.Create(0x163cd6124UL, 0UL);
+			t = Pclmulqdq.CarrylessMultiply(Sse2.And(x3, mask32), k5, 0x00);
+			x3 = Sse2.Xor(Sse2.ShiftRightLogical128BitLane(x3, 4), t);
+
+			// Barrett reduction 64 bits -> 32 bits
+			var up = Vector128.Create(0x1f7011641UL, 0x1db710641UL);
+			t = Pclmulqdq.CarrylessMultiply(Sse2.And(x3, mask32), up, 0x00);
+			t = Pclmulqdq.CarrylessMultiply(Sse2.And(t, mask32), up, 0x10);
+			x3 = Sse2.Xor(x3, t);
+
+			crcLocal = Sse41.Extract(x3.AsUInt32(), 1);
+
+			if (length > 0)
+			{
+				fixed (uint* table = _table)
+				{
+					while (--length >= 0)
+						crcLocal = table[(byte)(crcLocal ^ *ptr++)] ^ (crcLocal >> 8);
+				}
+			}
+
+			return ~crcLocal;
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		private static Vector128<ulong> Fold(Vector128<ulong> x, Vector128<ulong> data, Vector128<ulong> k)
+		{
+			var lo = Pclmulqdq.CarrylessMultiply(x, k, 0x00);
+			var hi = Pclmulqdq.CarrylessMultiply(x, k, 0x11);
+			return Sse2.Xor(Sse2.Xor(lo, hi), data);
+		}
+
+		private static unsafe uint AppendArm(uint crc, byte* ptr, int length)
+		{
+			uint crcLocal = ~crc;
+
+			if (Crc32.Arm64.IsSupported)
+			{
+				while (length >= 8)
+				{
+					crcLocal = Crc32.Arm64.ComputeCrc32(crcLocal, Unsafe.ReadUnaligned<ulong>(ptr));
+					ptr += 8;
+					length -= 8;
+				}
+			}
+
+			while (length >= 4)
+			{
+				crcLocal = Crc32.ComputeCrc32(crcLocal, Unsafe.ReadUnaligned<uint>(ptr));
+				ptr += 4;
+				length -= 4;
+			}
+
+			while (length > 0)
+			{
+				crcLocal = Crc32.ComputeCrc32(crcLocal, *ptr++);
+				length--;
+			}
+
+			return ~crcLocal;
+		}
+
+		internal unsafe uint AppendTable(uint crc, byte[] input, int offset, int length)
+		{
+			if (length == 0)
+				return crc;
+
+			fixed (byte* pBase = input)
+				return AppendTable(crc, pBase + offset, length);
+		}
+
+		internal unsafe uint AppendTable(uint crc, byte* ptr, int length)
+		{
+			uint crcLocal = ~crc;
+
+			fixed (uint* table = _table)
+			{
+				while (length >= 16)
+				{
+					var a = table[(3 * 256) + ptr[12]]
+						^ table[(2 * 256) + ptr[13]]
+						^ table[(1 * 256) + ptr[14]]
+						^ table[(0 * 256) + ptr[15]];
+
+					var b = table[(7 * 256) + ptr[8]]
+						^ table[(6 * 256) + ptr[9]]
+						^ table[(5 * 256) + ptr[10]]
+						^ table[(4 * 256) + ptr[11]];
+
+					var c = table[(11 * 256) + ptr[4]]
+						^ table[(10 * 256) + ptr[5]]
+						^ table[(9 * 256) + ptr[6]]
+						^ table[(8 * 256) + ptr[7]];
+
+					var d = table[(15 * 256) + ((byte)crcLocal ^ ptr[0])]
+						^ table[(14 * 256) + ((byte)(crcLocal >> 8) ^ ptr[1])]
+						^ table[(13 * 256) + ((byte)(crcLocal >> 16) ^ ptr[2])]
+						^ table[(12 * 256) + ((crcLocal >> 24) ^ ptr[3])];
+
+					crcLocal = d ^ c ^ b ^ a;
+					ptr += 16;
+					length -= 16;
+				}
+
+				while (--length >= 0)
+					crcLocal = table[(byte)(crcLocal ^ *ptr++)] ^ (crcLocal >> 8);
+			}
+
+			return ~crcLocal;
 		}
 	}
 }
